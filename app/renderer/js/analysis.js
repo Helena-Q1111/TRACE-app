@@ -318,7 +318,7 @@ function analyzeMidiToSegments(notes, bpb) {
     }
 
     // --- Stage 1: (root, core quality) by weighted-template cosine ---
-    function pickChord(m) {
+    function pickChord(m, requiredRoot = null) {
         let wNorm = 0;
         for (let pc = 0; pc < 12; pc++) wNorm += m.w[pc] * m.w[pc];
         wNorm = Math.sqrt(wNorm) || 1e-9;
@@ -328,6 +328,7 @@ function analyzeMidiToSegments(notes, bpb) {
         const bestTemplate = (allowSus) => {
             let top = null;
             for (const tpl of SCORING_TEMPLATES) {
+                if (requiredRoot !== null && tpl.root !== requiredRoot) continue;
                 if (m.w[tpl.root] < 1e-6) continue;
                 if (!allowSus && SUSPENDED_INTERVAL[tpl.quality] !== undefined) continue;
                 let dot = 0;
@@ -653,24 +654,30 @@ function analyzeMidiToSegments(notes, bpb) {
         // or remove a chord boundary. Upper-voice occurrences of the bass
         // pitch class do not count as evidence here.
         if (seg.bass !== seg.root) {
+            const from = fine.at(seg.startBeat), to = fine.at(seg.endBeat - 1e-6) + 1;
+            const m = fine.measure(from, to);
+
+            // Recognized sus chords always use the actual bass as their root.
+            // Re-read the pitches so the label and embedding change together.
+            if (SUSPENDED_INTERVAL[seg.quality] !== undefined) {
+                const bass = seg.bass;
+                const bassMeasurement = { ...m, bassPc: bass };
+                let chord = pickChord(bassMeasurement, bass);
+                // Exact sus-triad equivalence takes precedence over register:
+                // Gsus4/C = Csus2, and Csus2/G = Gsus4.
+                const pcs = seg.pcs.join(',');
+                const quality = ['sus2', 'sus4'].find(q =>
+                    CORE_TONES[q].map(iv => (bass + iv) % 12).sort((a, b) => a - b).join(',') === pcs);
+                if (quality) chord = { root: bass, quality, forcedTensionPc: -1 };
+                Object.assign(seg, describeChord(bassMeasurement, chord));
+            }
+
             const bassInterval = (seg.bass - seg.root + 12) % 12;
             const core = CORE_TONES[seg.quality];
             const suspension = bassInterval === SUSPENDED_INTERVAL[seg.quality];
             const unusualBass = suspension || !core.includes(bassInterval);
-            const from = fine.at(seg.startBeat), to = fine.at(seg.endBeat - 1e-6) + 1;
             const share = fine.bassShare(seg.bass, from, to);
-            const m = fine.measure(from, to);
             const minToneWeight = CFG.inversionRootRatio * m.wPlain[seg.bass];
-
-            // Gsus4/C and Csus2 spell exactly the same three notes. If all
-            // three are substantial, prefer the spelling rooted in the bass.
-            if (seg.quality === 'sus4' && suspension && share >= CFG.inversionBassShare) {
-                const alt = describeChord(m, { root: seg.bass, quality: 'sus2', forcedTensionPc: -1 });
-                if (alt.pcs.join(',') === seg.pcs.join(',')
-                    && CORE_TONES.sus2.every(iv => m.wPlain[(alt.root + iv) % 12] >= minToneWeight)) {
-                    Object.assign(seg, alt);
-                }
-            }
             if (seg.bass !== seg.root) {
                 const minShare = unusualBass ? CFG.unusualBassShare : CFG.inversionBassShare;
                 const requiredTones = unusualBass ? core : [0];
